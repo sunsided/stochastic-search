@@ -1,7 +1,8 @@
 //! Benchmarks for the hot paths: LRTDP trials on a corridor SSP, LRTDP against the bounded
 //! RTDP variants on a noisy corridor, LAO* against iLAO* and CG-iLAO*, POMCP simulations
-//! and DESPOT explorations on Tiger, tree reuse between decisions, the particle filter, and
-//! the multi-objective algorithms on a bi-objective corridor.
+//! and DESPOT explorations on Tiger, DESPOT explorations on `RockSample`, tree reuse between
+//! decisions, the particle filter, and the multi-objective algorithms on a bi-objective
+//! corridor.
 
 use std::hint::black_box;
 
@@ -9,9 +10,10 @@ use criterion::Criterion;
 use rand_core::Rng;
 use stochastic_search::{
     BeliefFilter, BrtdpConfig, Config, Despot, DespotConfig, FrtdpConfig, Limits, Mdp, MoMdp,
-    Objectives, Pomcp, PomcpConfig, Pomdp, RolloutPolicy, SplitMix64, Step, VpiRtdpConfig, Zero,
-    ZeroVector, brtdp, cg_ilao_star, despot, frtdp, heuristic_fn, ilao_star, imolao_star, lao_star,
-    lrtdp, mo_value_iteration, molao_star, molrtdp, pomcp, unit_interval, update_belief, vpi_rtdp,
+    Objectives, Pomcp, PomcpConfig, Pomdp, RolloutPolicy, SplitMix64, Step, UniformRandom,
+    VpiRtdpConfig, Zero, ZeroVector, brtdp, cg_ilao_star, despot, frtdp, heuristic_fn, ilao_star,
+    imolao_star, lao_star, lrtdp, mo_value_iteration, molao_star, molrtdp, pomcp, unit_interval,
+    update_belief, vpi_rtdp,
 };
 
 /// Runs every benchmark in this file with criterion's command-line flags.
@@ -23,6 +25,7 @@ fn main() {
     bench_lao(&mut criterion);
     bench_pomcp(&mut criterion);
     bench_despot(&mut criterion);
+    bench_rock_sample(&mut criterion);
     bench_reuse(&mut criterion);
     bench_belief(&mut criterion);
     bench_mo(&mut criterion);
@@ -311,6 +314,202 @@ fn bench_despot(criterion: &mut Criterion) {
             black_box(plan.value)
         });
     });
+}
+
+/// A `RockSample` state: the rover's cell and the hidden quality of the rocks.
+#[derive(Debug, Clone, Copy)]
+struct Rover {
+    /// Column, below the grid size until the rover leaves east.
+    x: u8,
+    /// Row, below the grid size.
+    y: u8,
+    /// Bit `i` is set while rock `i` is good and not sampled yet.
+    good: u16,
+}
+
+/// `RockSample(n, k)` (Smith and Simmons 2004): a rover on an `n` by `n` grid earns 10 per
+/// good rock sampled and for leaving east, and loses 10 per bad rock. Checking a rock reads
+/// its quality with a noise that grows with the distance.
+///
+/// Actions `0..4` move east, west, north and south (walls block), `4` samples, and `5 + i`
+/// checks rock `i`. Sampling an empty cell costs 100.
+struct RockSample {
+    /// The grid size `n`, at most `16`.
+    size: u8,
+    /// The cells of the `k` rocks, at most `16`.
+    rocks: Vec<(u8, u8)>,
+    /// The probability of a correct reading per cell (row by row) and rock.
+    accuracy: Vec<f64>,
+}
+
+impl RockSample {
+    /// An instance with `k` rocks on distinct cells drawn from a fixed seed.
+    fn new(size: u8, k: usize) -> Self {
+        let mut rng = SplitMix64::new(99);
+        let mut coordinate = || u8::try_from(rng.next_u64() % u64::from(size)).expect("small");
+        let mut rocks = Vec::new();
+        while rocks.len() < k {
+            let cell = (coordinate(), coordinate());
+            if !rocks.contains(&cell) {
+                rocks.push(cell);
+            }
+        }
+
+        let cells = (0..size).flat_map(|y| (0..size).map(move |x| (x, y)));
+        let accuracy = cells
+            .flat_map(|(x, y)| {
+                rocks
+                    .iter()
+                    .map(move |&rock| reading_accuracy((x, y), rock))
+            })
+            .collect();
+
+        Self {
+            size,
+            rocks,
+            accuracy,
+        }
+    }
+
+    /// The uniform belief over the rocks' qualities, with the rover at the west edge.
+    fn belief(&self) -> Vec<Rover> {
+        let y = self.size / 2;
+
+        (0..1_u16 << self.rocks.len())
+            .map(|good| Rover { x: 0, y, good })
+            .collect()
+    }
+
+    /// An upper bound on the discounted return: every good rock sampled as early as the
+    /// rover can reach it, and the earliest exit.
+    fn upper(&self, rover: Rover) -> f64 {
+        let reward_after = |steps: u8| 10.0 * 0.95_f64.powi(i32::from(steps));
+        let rocks: f64 = self
+            .rocks
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| rover.good >> i & 1 == 1)
+            .map(|(_, &(x, y))| reward_after(rover.x.abs_diff(x) + rover.y.abs_diff(y)))
+            .sum();
+
+        rocks + reward_after(self.size - 1 - rover.x)
+    }
+
+    /// The result of sampling the rover's cell: its state after that, and the reward.
+    fn sample(&self, rover: Rover) -> (Rover, f64) {
+        let Some(rock) = self.rocks.iter().position(|&r| r == (rover.x, rover.y)) else {
+            return (rover, -100.0);
+        };
+
+        let reward = if rover.good >> rock & 1 == 1 {
+            10.0
+        } else {
+            -10.0
+        };
+        let good = rover.good & !(1 << rock);
+
+        (Rover { good, ..rover }, reward)
+    }
+}
+
+/// The probability of reading a rock's quality correctly: 1 next to it, halfway to chance
+/// every 20 cells.
+fn reading_accuracy(from: (u8, u8), rock: (u8, u8)) -> f64 {
+    let (dx, dy) = (from.0.abs_diff(rock.0), from.1.abs_diff(rock.1));
+
+    0.5 + 0.5 * (-f64::from(dx).hypot(f64::from(dy)) / 20.0).exp2()
+}
+
+impl Pomdp for RockSample {
+    type State = Rover;
+    type Action = usize;
+    /// Whether the checked rock looks good; `None` for every other action.
+    type Observation = Option<bool>;
+
+    fn actions(&self, emit: impl FnMut(usize)) {
+        (0..5 + self.rocks.len()).for_each(emit);
+    }
+
+    #[inline]
+    fn step<R: Rng + ?Sized>(
+        &self,
+        &rover: &Rover,
+        &action: &usize,
+        rng: &mut R,
+    ) -> Step<Rover, Option<bool>> {
+        let Rover { x, y, good } = rover;
+        let next = match action {
+            0 if x + 1 == self.size => return Step::new(rover, None, 10.0).terminal(),
+            0 => Rover { x: x + 1, ..rover },
+            1 => Rover {
+                x: x.saturating_sub(1),
+                ..rover
+            },
+            2 => Rover {
+                y: y.saturating_sub(1),
+                ..rover
+            },
+            3 => Rover {
+                y: (y + 1).min(self.size - 1),
+                ..rover
+            },
+            4 => {
+                let (next, reward) = self.sample(rover);
+                return Step::new(next, None, reward);
+            }
+            check => {
+                let rock = check - 5;
+                let cell = usize::from(y) * usize::from(self.size) + usize::from(x);
+                let correct = unit_interval(rng) < self.accuracy[cell * self.rocks.len() + rock];
+                let reading = (good >> rock & 1 == 1) == correct;
+                return Step::new(rover, Some(reading), 0.0);
+            }
+        };
+
+        Step::new(next, None, 0.0)
+    }
+}
+
+/// The usual `RockSample` default policy: drive east until the rover leaves the grid.
+struct East;
+
+impl RolloutPolicy<Rover> for East {
+    fn action<R: Rng + ?Sized>(&mut self, _state: &Rover, _actions: usize, _rng: &mut R) -> usize {
+        0
+    }
+}
+
+/// 60 DESPOT explorations with 500 scenarios on `RockSample`, with the policy that drives
+/// east (its steps draw no random numbers) and with the uniform one.
+fn bench_rock_sample(criterion: &mut Criterion) {
+    let config = DespotConfig::default()
+        .with_max_depth(20)
+        .with_budget(Limits {
+            max_trials: Some(60),
+            ..DespotConfig::DEFAULT_LIMITS
+        });
+
+    let mut group = criterion.benchmark_group("despot rock sample 60 explorations");
+    group.sample_size(10);
+    for (size, rocks) in [(7, 8), (11, 11)] {
+        let model = RockSample::new(size, rocks);
+        let belief = model.belief();
+        group.bench_function(format!("({size}, {rocks}) east"), |bencher| {
+            bencher.iter(|| {
+                let plan = despot(&model, &belief, East, |s: &Rover| model.upper(*s), config);
+                black_box(plan.expect("valid input").value)
+            });
+        });
+        group.bench_function(format!("({size}, {rocks}) uniform"), |bencher| {
+            bencher.iter(|| {
+                let upper = |s: &Rover| model.upper(*s);
+                let plan = despot(&model, &belief, UniformRandom, upper, config);
+                black_box(plan.expect("valid input").value)
+            });
+        });
+    }
+
+    group.finish();
 }
 
 /// A bi-objective corridor of 30 cells: `run` costs `[1, 0]` and slips back in place with
