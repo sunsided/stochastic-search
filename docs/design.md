@@ -671,6 +671,23 @@ Tests check `ell <= mu` at every node, a non-increasing root `mu`, a non-decreas
 `ell` without regularization, identical trees for one seed, and a one-node tree under a
 huge `lambda`.
 
+Batched simulation (Vec-DESPOT; Jin, Tang and Cai 2026, arXiv 2612.19910) is not implemented.
+A single-threaded prototype with structure-of-arrays rollouts and one batched step per action
+was measured on RockSample (7, 8) and (11, 11) with 500 scenarios, on the default x86-64
+target, with identical plans:
+
+- default policy that always drives east: 1.25 to 1.7 times faster than the scalar search as
+  it is, and 0.87 to 1.2 times as fast as one that seeds the step generator on the first
+  draw. So most of the gain came from skipping seeds that no step reads, not from the layout;
+- uniform default policy, where scenarios of a node take different actions: no gain.
+
+The machine was busy, so differences below about 10% are noise. A batched search would also
+need a second model trait and a policy that picks one action per node instead of per state.
+
+Seeding on the first draw is not in the crate either: it sped up the prototype's model, but
+slowed down Tiger and the RockSample of `benches/planners.rs`. Marking the model's `step`
+`#[inline]` was the one change that helped without a cost.
+
 ## Error handling
 
 Algorithms return `Result<Solution, Error<S>>` (`SolveResult<M>`). A solution's `Status` is
